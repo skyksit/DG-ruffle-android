@@ -79,8 +79,9 @@ R8/minification it must `-keep` them.
 
 ### Optional callbacks
 
-Both are looked up with `get_method_id(...).ok()` and the pending
-`NoSuchMethodError` is cleared, so a host without them still starts:
+Both are looked up with `get_method_id(...).ok()`; jni 0.22 catches and clears
+the `NoSuchMethodError` a failed lookup throws, so a host without them still
+starts:
 
 | Callback | JNI signature | Notes |
 | --- | --- | --- |
@@ -118,7 +119,7 @@ companion object {
 ### Lifecycle requirements
 
 - **`nativeCleanup()` must be called from `onDestroy()`.** The panic hook
-  installed by `nativeInit` captures a `GlobalRef` to the crash callback and
+  installed by `nativeInit` captures a global reference to the crash callback and
   `CRASH_CALLBACK_REF` holds a second one. Neither is released until
   `nativeCleanup()` runs, so skipping it leaks the Activity for the life of
   the process.
@@ -147,6 +148,28 @@ companion object {
 - **Virtual mouse events need a cursor position.** `mousedown`/`mouseup` are
   dropped until the surface has been touched at least once, since there is no
   meaningful place to click before that.
+
+- **JNI failures surface as Java exceptions.** Every native method runs
+  through jni 0.22's `EnvUnowned::with_env`, so a JNI error or a Rust panic
+  inside one throws a `RuntimeException` to the caller instead of aborting the
+  process. Event-posting methods (`keydown`, `mousedown`, `togglePause`, ...)
+  called after the event loop has shut down still just log and drop the event.
+
+### HTTPS (rustls-platform-verifier)
+
+Network loads use reqwest with rustls, and certificates are verified against
+Android's trust store by `rustls-platform-verifier`. Its Rust half is
+initialised by `run()` from the activity's class loader, but its **Kotlin half
+must be in the host APK**: build `vendor/rustls-platform-verifier` (a git
+submodule; see the `:rustls-platform-verifier` Gradle module) or depend on the
+matching `rustls-platform-verifier-android` artifact, and add
+
+```
+-keep, includedescriptorclasses class org.rustls.platformverifier.** { *; }
+```
+
+if the host minifies. Without it, local SWFs play normally but every HTTPS
+request fails.
 
 ### Drawing a cursor
 

@@ -4,8 +4,6 @@ import com.android.build.api.variant.FilterConfiguration.FilterType.ABI
 import com.android.build.gradle.internal.cxx.configure.gradleLocalProperties
 import com.github.willir.rust.CargoNdkBuildTask
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-import org.jetbrains.kotlin.konan.properties.hasProperty
-import org.jetbrains.kotlin.konan.properties.propertyList
 
 val localProperties = gradleLocalProperties(rootDir, providers)
 val abiFilterList = ((localProperties["ABI_FILTERS"] ?: properties["ABI_FILTERS"]) as? String)
@@ -14,21 +12,21 @@ val abiCodes = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2, "x86" to 3, "x86_64" 
 
 plugins {
     alias(libs.plugins.androidApplication)
-    alias(libs.plugins.jetbrainsKotlinAndroid)
     alias(libs.plugins.cargoNdkAndroid)
     alias(libs.plugins.composeCompiler)
 }
 
 android {
     namespace = "rs.ruffle"
-    compileSdk = 36
+    compileSdk = 37
+    compileSdkMinor = 2
 
     defaultConfig {
         applicationId = "rs.ruffle"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 260902
-        versionName = "0.260902"
+        targetSdk = 37
+        versionCode = 261214
+        versionName = "0.261214"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -56,13 +54,20 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_1_8
-        targetCompatibility = JavaVersion.VERSION_1_8
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
     }
 
     buildFeatures {
         compose = true
         prefab = true
+    }
+
+    testOptions {
+        unitTests {
+            // Required by AGP's Compose Preview support.
+            isIncludeAndroidResources = true
+        }
     }
 
     packaging {
@@ -101,7 +106,7 @@ android {
 
 kotlin {
     compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_1_8)
+        jvmTarget.set(JvmTarget.JVM_11)
     }
 }
 
@@ -117,6 +122,7 @@ androidComponents {
 
 dependencies {
 
+    implementation(project(":rustls-platform-verifier"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
@@ -156,7 +162,7 @@ cargoNdk {
     apiLevel = 26
     buildType = "release"
 
-    if (localProperties.hasProperty("ndkTargets")) {
-        targets = ArrayList(localProperties.propertyList("ndkTargets"))
+    localProperties.getProperty("ndkTargets")?.let { ndkTargets ->
+        targets = ArrayList(ndkTargets.split(Regex("\\s+")).filter { it.isNotEmpty() })
     }
 }

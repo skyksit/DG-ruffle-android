@@ -8,9 +8,11 @@ mod trace;
 use custom_event::RuffleEvent;
 
 use jni::{
-    objects::{JObject, JString},
-    sys::{self, jfloatArray, jint, jobject},
-    JNIEnv, JavaVM,
+    errors::ThrowRuntimeExAndDefault,
+    jni_sig, jni_str,
+    objects::{JFloatArray, JObject, JString},
+    sys::{self, jint, jobject},
+    Env, EnvUnowned, JavaVM,
 };
 use keycodes::{
     android_key_event_to_ruffle_key_descriptor, key_tag_to_key_descriptor,
@@ -34,7 +36,8 @@ use wgpu::rwh::{AndroidDisplayHandle, HasWindowHandle, RawDisplayHandle};
 use android_activity::input::{InputEvent, KeyAction, MotionAction};
 use android_activity::{AndroidApp, AndroidAppWaker, InputStatus, MainEvent, PollEvent};
 use backtrace::Backtrace;
-use jni::objects::{GlobalRef, JClass};
+use jni::objects::JClass;
+use jni::refs::Global;
 
 use audio::AAudioAudioBackend;
 use url::Url;
@@ -44,7 +47,7 @@ use ruffle_core::{
     backend::navigator::OwnedFuture,
     backend::ui::MouseCursor,
     events::{LogicalKey, MouseButton, PlayerEvent},
-    tag_utils::SwfMovie,
+    tag_utils::SwfMovieData,
     Player, PlayerBuilder, ViewportDimensions,
 };
 use ruffle_frontend_utils::backends::storage::DiskStorageBackend;
@@ -135,7 +138,7 @@ impl<E: std::error::Error + 'static> FutureSpawner<E> for AndroidExecutor {
 static CONTENT_READY_NOTIFIED: AtomicBool = AtomicBool::new(false);
 
 /// Crash callback global reference, kept so `nativeCleanup` can release it.
-static CRASH_CALLBACK_REF: Mutex<Option<GlobalRef>> = Mutex::new(None);
+static CRASH_CALLBACK_REF: Mutex<Option<Global<JObject<'static>>>> = Mutex::new(None);
 
 /// Last virtual cursor position, or `None` while the surface has not been
 /// touched yet. Must not be a `(0.0, 0.0)` sentinel: that is a legitimate
@@ -287,25 +290,16 @@ fn reprime_cursor(player: &Mutex<Player>) {
 /// implementation that calls back into a native method needing the player
 /// would otherwise deadlock. It also runs on the event-loop thread, not the
 /// main thread, so the host has to post to its own looper before touching UI.
-fn notify_content_ready_once() {
+fn notify_content_ready_once(app: &AndroidApp) {
     if CONTENT_READY_NOTIFIED.swap(true, Ordering::SeqCst) {
         return;
     }
-    match get_jvm() {
-        Ok((jvm, activity)) => match jvm.attach_current_thread() {
-            Ok(mut env) => {
-                JavaInterface::on_content_ready(&mut env, &activity);
-                log::info!("Notified Java that content is ready");
-            }
-            Err(e) => {
-                // Let a later tick retry rather than losing the signal.
-                CONTENT_READY_NOTIFIED.store(false, Ordering::SeqCst);
-                log::warn!("Could not attach thread to notify content ready: {e}");
-            }
-        },
+    match with_activity(app, JavaInterface::on_content_ready) {
+        Ok(()) => log::info!("Notified Java that content is ready"),
         Err(e) => {
+            // Let a later tick retry rather than losing the signal.
             CONTENT_READY_NOTIFIED.store(false, Ordering::SeqCst);
-            log::warn!("JVM unavailable to notify content ready: {e}");
+            log::warn!("Could not notify Java that content is ready: {e}");
         }
     }
 }
@@ -318,26 +312,39 @@ fn notify_content_ready_once() {
 /// window -- and a panic there would unwind out of `extern "C"` and abort the
 /// whole process instead of failing one call.
 ///
+/// The field holds an `EventSender` -- that is what `run()` stores -- and must
+/// be read back as one: `get_rust_field` does not check the type, so reading
+/// it as anything else is undefined behaviour. Going through `EventSender`
+/// also wakes the event loop, so the event is handled without waiting for the
+/// next frame or poll timeout.
+///
 /// # Safety
 /// `this` must be the `PlayerActivity` whose `eventLoopHandle` was set by
-/// `run()`, as for `JNIEnv::get_rust_field`.
-unsafe fn post_event(env: &mut JNIEnv, this: &JObject, event: RuffleEvent) -> bool {
-    // Resolve the borrow of `env` before touching it again on the error path.
-    let outcome = match env.get_rust_field::<_, _, Sender<RuffleEvent>>(this, "eventLoopHandle") {
-        Ok(event_loop) => Ok(event_loop.send(event).is_ok()),
-        Err(e) => Err(e.to_string()),
-    };
-
-    match outcome {
-        Ok(queued) => queued,
-        Err(msg) => {
-            // A failed field lookup can leave a pending exception; clear it so
-            // the next JNI call on this thread is not poisoned by it.
-            let _ = env.exception_clear();
-            log::warn!("Event loop unavailable, dropping event: {msg}");
+/// `run()`, as for `Env::get_rust_field`.
+unsafe fn post_event(env: &mut Env, this: &JObject, event: RuffleEvent) -> bool {
+    match unsafe { env.get_rust_field::<_, _, EventSender>(this, jni_str!("eventLoopHandle")) } {
+        Ok(event_loop) => {
+            event_loop.send(event);
+            true
+        }
+        Err(e) => {
+            // jni 0.22 clears any exception the failed lookup raised, so the
+            // next JNI call on this thread is not poisoned by it.
+            log::warn!("Event loop unavailable, dropping event: {e}");
             false
         }
     }
+}
+
+/// Runs a JNI entry point's body, turning a JNI error or a panic into a Java
+/// `RuntimeException` instead of unwinding across `extern "C"`.
+fn with_jni<'local, T: Default>(
+    unowned_env: &mut EnvUnowned<'local>,
+    f: impl FnOnce(&mut Env<'local>) -> jni::errors::Result<T>,
+) -> T {
+    unowned_env
+        .with_env(f)
+        .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 #[tokio::main]
@@ -354,22 +361,29 @@ async fn run(app: AndroidApp) {
     };
 
     log::info!("Starting event loop...");
-    let trace_output;
-    let android_storage_dir;
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr() as *mut sys::JavaVM) };
+    // This is a global reference, so it can only be borrowed, not wrapped as a local one.
+    let activity_raw = app.activity_as_ptr() as jobject;
 
     // The .so outlives the Activity, so clear everything a previous run left
     // behind before starting a new one.
     reset_player_state();
     log::info!("Player state reset: playing, cursor unknown");
 
-    unsafe {
-        let vm = JavaVM::from_raw(app.vm_as_ptr() as *mut sys::JavaVM).expect("JVM must exist");
-        let activity = JObject::from_raw(app.activity_as_ptr() as jobject);
-        let mut jni_env = vm.get_env().unwrap();
-        trace_output = JavaInterface::get_trace_output(&mut jni_env, &activity);
-        android_storage_dir = JavaInterface::get_android_data_storage_dir(&mut jni_env, &activity);
-        let _ = jni_env.set_rust_field(activity, "eventLoopHandle", sender.clone());
-    }
+    let (trace_output, android_storage_dir) = vm
+        .attach_current_thread(|env| -> jni::errors::Result<_> {
+            let activity = unsafe { env.as_cast_raw::<JObject>(&activity_raw) }?;
+            let trace_output = JavaInterface::get_trace_output(env, &activity);
+            let android_storage_dir = JavaInterface::get_android_data_storage_dir(env, &activity);
+            let _ = unsafe {
+                env.set_rust_field(&*activity, jni_str!("eventLoopHandle"), sender.clone())
+            };
+            // Lets reqwest verify server certificates using Android's trust store.
+            let context = env.new_local_ref(&*activity)?;
+            rustls_platform_verifier::android::init_with_env(env, context)?;
+            Ok((trace_output, android_storage_dir))
+        })
+        .expect("JNI calls on the main thread must succeed");
 
     while !quit {
         let mut needs_redraw = false;
@@ -611,13 +625,16 @@ async fn run(app: AndroidApp) {
 
                                 let player = &playerbox.as_ref().unwrap().player;
                                 let mut player_lock = player.lock().unwrap();
-                                let (jvm, activity) = get_jvm().unwrap();
-                                let mut env = jvm.attach_current_thread().unwrap();
-                                let url = JavaInterface::get_swf_uri(&mut env, &activity);
-                                let bytes = JavaInterface::get_swf_bytes(&mut env, &activity);
+                                let (url, bytes) = with_activity(&app, |env, activity| {
+                                    (
+                                        JavaInterface::get_swf_uri(env, activity),
+                                        JavaInterface::get_swf_bytes(env, activity),
+                                    )
+                                })
+                                .unwrap();
 
                                 if let Some(bytes) = bytes {
-                                    let movie = SwfMovie::from_data(&bytes, url, None, None).unwrap();
+                                    let movie = SwfMovieData::from_data(&bytes, url, None, None).unwrap();
                                     player_lock.mutate_with_update_context(|context| {
                                         context.set_root_movie(movie);
                                     });
@@ -649,8 +666,8 @@ async fn run(app: AndroidApp) {
                                 while inputs.next(|input| match input {
                                     InputEvent::MotionEvent(event) => {
                                         let window = native_window.as_ref().unwrap();
-                                        let coords: (i32, i32) = get_loc_in_window();
-                                        let view_size = get_view_size().unwrap();
+                                        let coords: (i32, i32) = get_loc_in_window(&app);
+                                        let view_size = get_view_size(&app).unwrap();
                                         let action = event.action();
                                         // Mouse mode: 0 = Direct Touch, 1 = Relative Swipe
                                         let mouse_mode = MOUSE_MODE.load(Ordering::Relaxed);
@@ -945,9 +962,11 @@ async fn run(app: AndroidApp) {
                 if let Some(player) = playerbox.as_ref() {
                     log::warn!("preparing context menu!");
                     let items = player.player.lock().unwrap().prepare_context_menu();
-                    let (jvm, activity) = get_jvm().unwrap();
-                    let mut env = jvm.attach_current_thread().unwrap();
-                    JavaInterface::show_context_menu(&mut env, &activity, &items);
+                    if let Err(e) = with_activity(&app, |env, activity| {
+                        JavaInterface::show_context_menu(env, activity, &items)
+                    }) {
+                        log::warn!("Could not show context menu: {e}");
+                    }
 
                     // Keep the cursor primed after requesting the menu.
                     reprime_cursor(&player.player);
@@ -975,10 +994,8 @@ async fn run(app: AndroidApp) {
                 }
                 // Always notify Java so a waiting caller is released even
                 // when no player exists yet.
-                if let Ok((jvm, activity)) = get_jvm() {
-                    if let Ok(mut env) = jvm.attach_current_thread() {
-                        JavaInterface::on_shared_objects_flushed(&mut env, &activity);
-                    }
+                if let Err(e) = with_activity(&app, JavaInterface::on_shared_objects_flushed) {
+                    log::warn!("Could not notify Java that shared objects were flushed: {e}");
                 }
             }
         }
@@ -1004,7 +1021,7 @@ async fn run(app: AndroidApp) {
                 }
                 // Deliberately outside the lock above.
                 if content_ready {
-                    notify_content_ready_once();
+                    notify_content_ready_once(&app);
                 }
             } else {
                 next_frame_time = None;
@@ -1020,101 +1037,111 @@ async fn run(app: AndroidApp) {
         }
     }
 
-    unsafe {
-        let vm = JavaVM::from_raw(app.vm_as_ptr() as *mut sys::JavaVM).expect("JVM must exist");
-        let activity = JObject::from_raw(app.activity_as_ptr() as jobject);
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = unsafe { env.as_cast_raw::<JObject>(&activity_raw) }?;
         // Ensure that we take the EventSender back, or we'll leak it
-        let _: Result<EventSender, _> = vm
-            .get_env()
-            .unwrap()
-            .take_rust_field(activity, "eventLoopHandle");
-    }
+        let _: jni::errors::Result<EventSender> =
+            unsafe { env.take_rust_field(&*activity, jni_str!("eventLoopHandle")) };
+        Ok(())
+    });
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_keydown(
-    mut env: JNIEnv,
-    this: JObject,
-    key_tag: JString,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_keydown<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    this: JObject<'local>,
+    key_tag: JString<'local>,
 ) {
-    let tag: String = env
-        .get_string(&key_tag)
-        .expect("Couldn't get java string!")
-        .into();
-
-    if let Some(desc) = key_tag_to_key_descriptor(&tag) {
-        post_event(
-            &mut env,
-            &this,
-            RuffleEvent::VirtualKeyEvent {
-                down: true,
-                key_descriptor: desc,
-            },
-        );
-    }
+    with_jni(&mut unowned_env, |env| {
+        let tag = key_tag.try_to_string(env)?;
+        if let Some(desc) = key_tag_to_key_descriptor(&tag) {
+            unsafe {
+                post_event(
+                    env,
+                    &this,
+                    RuffleEvent::VirtualKeyEvent {
+                        down: true,
+                        key_descriptor: desc,
+                    },
+                )
+            };
+        }
+        Ok(())
+    })
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_keyup(
-    mut env: JNIEnv,
-    this: JObject,
-    key_tag: JString,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_keyup<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    this: JObject<'local>,
+    key_tag: JString<'local>,
 ) {
-    let tag: String = env
-        .get_string(&key_tag)
-        .expect("Couldn't get java string!")
-        .into();
-
-    if let Some(desc) = key_tag_to_key_descriptor(&tag) {
-        post_event(
-            &mut env,
-            &this,
-            RuffleEvent::VirtualKeyEvent {
-                down: false,
-                key_descriptor: desc,
-            },
-        );
-    }
+    with_jni(&mut unowned_env, |env| {
+        let tag = key_tag.try_to_string(env)?;
+        if let Some(desc) = key_tag_to_key_descriptor(&tag) {
+            unsafe {
+                post_event(
+                    env,
+                    &this,
+                    RuffleEvent::VirtualKeyEvent {
+                        down: false,
+                        key_descriptor: desc,
+                    },
+                )
+            };
+        }
+        Ok(())
+    })
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_keydownByCode(
-    mut env: JNIEnv,
-    this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_keydownByCode<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    this: JObject<'local>,
     keycode: jint,
 ) {
-    if let Some(desc) = keycode_to_key_descriptor(keycode) {
-        post_event(
-            &mut env,
-            &this,
-            RuffleEvent::VirtualKeyEvent {
-                down: true,
-                key_descriptor: desc,
-            },
-        );
-    }
+    with_jni(&mut unowned_env, |env| {
+        if let Some(desc) = keycode_to_key_descriptor(keycode) {
+            unsafe {
+                post_event(
+                    env,
+                    &this,
+                    RuffleEvent::VirtualKeyEvent {
+                        down: true,
+                        key_descriptor: desc,
+                    },
+                )
+            };
+        }
+        Ok(())
+    })
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_keyupByCode(
-    mut env: JNIEnv,
-    this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_keyupByCode<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    this: JObject<'local>,
     keycode: jint,
 ) {
-    if let Some(desc) = keycode_to_key_descriptor(keycode) {
-        post_event(
-            &mut env,
-            &this,
-            RuffleEvent::VirtualKeyEvent {
-                down: false,
-                key_descriptor: desc,
-            },
-        );
-    }
+    with_jni(&mut unowned_env, |env| {
+        if let Some(desc) = keycode_to_key_descriptor(keycode) {
+            unsafe {
+                post_event(
+                    env,
+                    &this,
+                    RuffleEvent::VirtualKeyEvent {
+                        down: false,
+                        key_descriptor: desc,
+                    },
+                )
+            };
+        }
+        Ok(())
+    })
 }
 
 /// Convert button code to MouseButton
@@ -1130,84 +1157,115 @@ fn button_code_to_mouse_button(button_code: jint) -> MouseButton {
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_mousedown(
-    mut env: JNIEnv,
-    this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_mousedown<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    this: JObject<'local>,
     button_code: jint,
 ) {
-    post_event(
-        &mut env,
-        &this,
-        RuffleEvent::VirtualMouseEvent {
-            down: true,
-            button: button_code_to_mouse_button(button_code),
-        },
-    );
+    with_jni(&mut unowned_env, |env| {
+        unsafe {
+            post_event(
+                env,
+                &this,
+                RuffleEvent::VirtualMouseEvent {
+                    down: true,
+                    button: button_code_to_mouse_button(button_code),
+                },
+            )
+        };
+        Ok(())
+    })
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_mouseup(
-    mut env: JNIEnv,
-    this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_mouseup<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    this: JObject<'local>,
     button_code: jint,
 ) {
-    post_event(
-        &mut env,
-        &this,
-        RuffleEvent::VirtualMouseEvent {
-            down: false,
-            button: button_code_to_mouse_button(button_code),
-        },
-    );
+    with_jni(&mut unowned_env, |env| {
+        unsafe {
+            post_event(
+                env,
+                &this,
+                RuffleEvent::VirtualMouseEvent {
+                    down: false,
+                    button: button_code_to_mouse_button(button_code),
+                },
+            )
+        };
+        Ok(())
+    })
 }
 
-pub fn get_jvm<'a>() -> Result<(jni::JavaVM, JObject<'a>), Box<dyn std::error::Error>> {
-    // Create a VM for executing Java calls
-    let context = ndk_context::android_context();
-    let activity = unsafe { JObject::from_raw(context.context().cast()) };
-    let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) }?;
+/// Attaches the current thread to the JVM and runs `f` with the JNI environment and the activity.
+///
+/// Note: The activity can't be taken from `ndk_context`, because since android-activity 0.6.1,
+/// that holds the `Application` instead.
+pub fn with_activity<T>(
+    app: &AndroidApp,
+    f: impl FnOnce(&mut Env, &JObject) -> T,
+) -> jni::errors::Result<T> {
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
 
-    Ok((vm, activity))
+    // This is a global reference, so it can only be borrowed, not wrapped as a local one.
+    let activity_raw = app.activity_as_ptr() as jobject;
+
+    vm.attach_current_thread(|env| {
+        let activity = unsafe { env.as_cast_raw::<JObject>(&activity_raw) }?;
+        Ok(f(env, &activity))
+    })
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_requestContextMenu(
-    mut env: JNIEnv,
-    this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_requestContextMenu<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    this: JObject<'local>,
 ) {
-    post_event(&mut env, &this, RuffleEvent::RequestContextMenu);
+    with_jni(&mut unowned_env, |env| {
+        unsafe { post_event(env, &this, RuffleEvent::RequestContextMenu) };
+        Ok(())
+    })
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_runContextMenuCallback(
-    mut env: JNIEnv,
-    this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_runContextMenuCallback<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    this: JObject<'local>,
     index: jint,
 ) {
-    post_event(
-        &mut env,
-        &this,
-        RuffleEvent::RunContextMenuCallback(index as usize),
-    );
+    with_jni(&mut unowned_env, |env| {
+        unsafe {
+            post_event(
+                env,
+                &this,
+                RuffleEvent::RunContextMenuCallback(index as usize),
+            )
+        };
+        Ok(())
+    })
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_clearContextMenu(
-    mut env: JNIEnv,
-    this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_clearContextMenu<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    this: JObject<'local>,
 ) {
-    post_event(&mut env, &this, RuffleEvent::ClearContextMenu);
+    with_jni(&mut unowned_env, |env| {
+        unsafe { post_event(env, &this, RuffleEvent::ClearContextMenu) };
+        Ok(())
+    })
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_setMouseMode(
-    _env: JNIEnv,
-    _this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_setMouseMode<'local>(
+    _env: EnvUnowned<'local>,
+    _this: JObject<'local>,
     mode: jint,
 ) {
     // mode: 0 = Direct Touch, 1 = Relative Swipe
@@ -1229,9 +1287,9 @@ pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_setMouseMode(
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_setTouchClickEnabled(
-    _env: JNIEnv,
-    _this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_setTouchClickEnabled<'local>(
+    _env: EnvUnowned<'local>,
+    _this: JObject<'local>,
     enabled: jint,
 ) {
     // enabled: 0 = disabled (only mouse move), 1 = enabled (mouse click on touch)
@@ -1245,9 +1303,9 @@ pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_setTouchClickEnabled(
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_setBackendMode(
-    _env: JNIEnv,
-    _this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_setBackendMode<'local>(
+    _env: EnvUnowned<'local>,
+    _this: JObject<'local>,
     mode: jint,
 ) {
     // mode: 0 = Vulkan (default), 1 = OpenGL
@@ -1275,9 +1333,9 @@ pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_setBackendMode(
 /// this rather than echoing the request back to the user.
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_getActiveBackend(
-    _env: JNIEnv,
-    _this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_getActiveBackend<'local>(
+    _env: EnvUnowned<'local>,
+    _this: JObject<'local>,
 ) -> jint {
     match ACTIVE_BACKEND.load(Ordering::SeqCst) {
         BACKEND_UNDECIDED => -1,
@@ -1293,35 +1351,37 @@ pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_getActiveBackend(
 /// out-of-range coordinates are legitimate values.
 ///
 /// Safe to call from any thread; reads one atomic, takes no lock and makes no
-/// JVM call beyond allocating the result.
+/// JVM call beyond allocating the result. If that allocation fails it returns
+/// null rather than throwing.
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_getCursorPosition(
-    env: JNIEnv,
-    _this: JObject,
-) -> jfloatArray {
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_getCursorPosition<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+) -> JFloatArray<'local> {
     let packed = CURSOR_VIEW_POS.load(Ordering::Relaxed);
     if packed == CURSOR_UNKNOWN {
-        return JObject::null().into_raw();
+        return JFloatArray::default();
     }
     let x = f32::from_bits((packed >> 32) as u32);
     let y = f32::from_bits(packed as u32);
 
-    // Allocation can fail; a panic here would abort across extern "C".
-    let array = match env.new_float_array(2) {
-        Ok(array) => array,
-        Err(e) => {
-            let _ = env.exception_clear();
-            log::warn!("getCursorPosition: could not allocate result: {e}");
-            return JObject::null().into_raw();
+    with_jni(&mut unowned_env, |env| {
+        let array = match env.new_float_array(2) {
+            Ok(array) => array,
+            Err(e) => {
+                env.exception_clear();
+                log::warn!("getCursorPosition: could not allocate result: {e}");
+                return Ok(JFloatArray::default());
+            }
+        };
+        if let Err(e) = array.set_region(env, 0, &[x, y]) {
+            env.exception_clear();
+            log::warn!("getCursorPosition: could not fill result: {e}");
+            return Ok(JFloatArray::default());
         }
-    };
-    if let Err(e) = env.set_float_array_region(&array, 0, &[x, y]) {
-        let _ = env.exception_clear();
-        log::warn!("getCursorPosition: could not fill result: {e}");
-        return JObject::null().into_raw();
-    }
-    array.into_raw()
+        Ok(array)
+    })
 }
 
 /// The cursor shape Ruffle currently wants: 0 = Arrow, 1 = Hand (over a
@@ -1330,9 +1390,9 @@ pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_getCursorPosition(
 /// Safe to call from any thread.
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_getCursorShape(
-    _env: JNIEnv,
-    _this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_getCursorShape<'local>(
+    _env: EnvUnowned<'local>,
+    _this: JObject<'local>,
 ) -> jint {
     match CURSOR_SHAPE.load(Ordering::Relaxed) {
         CURSOR_SHAPE_UNKNOWN => -1,
@@ -1342,7 +1402,10 @@ pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_getCursorShape(
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_togglePause(mut env: JNIEnv, this: JObject) {
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_togglePause<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    this: JObject<'local>,
+) {
     // Flip the flag here, synchronously, so a host that calls isPaused()
     // straight after this gets the new state. Applying it to the player has to
     // happen on the event-loop thread, and that lags by at least one loop
@@ -1356,23 +1419,29 @@ pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_togglePause(mut env: JNIE
 
     // If the loop is already gone the flag still reflects intent, and
     // InitWindow honours it if a player comes back.
-    post_event(&mut env, &this, RuffleEvent::TogglePause);
+    with_jni(&mut unowned_env, |env| {
+        unsafe { post_event(env, &this, RuffleEvent::TogglePause) };
+        Ok(())
+    })
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_flushSharedObjects(
-    mut env: JNIEnv,
-    this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_flushSharedObjects<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    this: JObject<'local>,
 ) {
-    post_event(&mut env, &this, RuffleEvent::FlushSharedObjects);
+    with_jni(&mut unowned_env, |env| {
+        unsafe { post_event(env, &this, RuffleEvent::FlushSharedObjects) };
+        Ok(())
+    })
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_isPaused(
-    _env: JNIEnv,
-    _this: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_isPaused<'local>(
+    _env: EnvUnowned<'local>,
+    _this: JObject<'local>,
 ) -> jint {
     if IS_PAUSED.load(Ordering::SeqCst) {
         1
@@ -1383,20 +1452,25 @@ pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_isPaused(
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_nativeInit(
-    mut env: JNIEnv,
-    class: JClass,
-    crash_callback: JObject,
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_nativeInit<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    class: JClass<'local>,
+    crash_callback: JObject<'local>,
 ) {
-    let crash_callback_ref = env.new_global_ref(crash_callback).unwrap();
+    with_jni(&mut unowned_env, |env| {
+        native_init(env, &class, &crash_callback)
+    })
+}
+
+fn native_init(env: &mut Env, class: &JClass, crash_callback: &JObject) -> jni::errors::Result<()> {
+    let crash_callback = env.new_global_ref(crash_callback)?;
 
     // Keep a reference so nativeCleanup() can release it.
     if let Ok(mut stored_ref) = CRASH_CALLBACK_REF.lock() {
-        *stored_ref = Some(crash_callback_ref.clone());
+        *stored_ref = Some(env.new_global_ref(&*crash_callback)?);
     }
 
-    let crash_callback = crash_callback_ref;
-    let jvm = env.get_java_vm().unwrap();
+    let jvm = env.get_java_vm()?;
 
     // Debug builds log verbosely; release builds keep warnings and errors.
     #[cfg(debug_assertions)]
@@ -1454,34 +1528,39 @@ pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_nativeInit(
         };
         log::error!(target: "panic","{}", full);
 
-        let mut env = jvm.attach_current_thread().unwrap();
-        if env.exception_check().unwrap() {
-            // There's a pending exception, java will discover this on their own
-        } else {
-            let java_message = env.new_string(full).unwrap();
-            let crash_callback = env.new_global_ref(&crash_callback).unwrap();
+        // Any exception already pending on this thread is stashed by the attachment while the
+        // callback runs, and re-thrown afterwards, so java will still discover it on their own.
+        let result = jvm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let java_message = env.new_string(full)?;
             env.call_method(
-                crash_callback,
-                "onCrash",
-                "(Ljava/lang/String;)V",
+                &*crash_callback,
+                jni_str!("onCrash"),
+                jni_sig!("(Ljava/lang/String;)V"),
                 &[(&java_message).into()],
-            )
-            .unwrap();
+            )?;
+            Ok(())
+        });
+        if let Err(e) = result {
+            log::error!(target: "panic", "Failed to report crash to java: {}", e);
         }
     }));
 
-    JavaInterface::init(&mut env, &class)
+    JavaInterface::init(env, class);
+    Ok(())
 }
 
 /// Release the JNI global references held for crash reporting.
 ///
 /// **The host must call this from `Activity.onDestroy()`.** The panic hook
-/// installed by `nativeInit` captures a `GlobalRef` to the crash callback, and
+/// installed by `nativeInit` captures a global reference to the crash callback, and
 /// `CRASH_CALLBACK_REF` holds a second one; neither is released until this
 /// runs, so skipping it keeps the Activity alive for the life of the process.
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_nativeCleanup(_env: JNIEnv, _class: JClass) {
+pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_nativeCleanup<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
     log::info!("nativeCleanup called - releasing Global References");
 
     // Dropping the hook releases the crash_callback its closure captured.
@@ -1499,28 +1578,27 @@ pub unsafe extern "C" fn Java_rs_ruffle_PlayerActivity_nativeCleanup(_env: JNIEn
     log::info!("nativeCleanup completed successfully");
 }
 
-fn get_loc_in_window() -> (i32, i32) {
-    let (jvm, activity) = get_jvm().unwrap();
-    let mut env = jvm.attach_current_thread().unwrap();
-
+fn get_loc_in_window(app: &AndroidApp) -> (i32, i32) {
     // no worky :(
     //ndk_glue::native_activity().show_soft_input(true);
 
-    JavaInterface::get_loc_in_window(&mut env, &activity)
+    with_activity(app, JavaInterface::get_loc_in_window).unwrap()
 }
 
-fn get_view_size() -> Result<(i32, i32), Box<dyn std::error::Error>> {
-    let (jvm, activity) = get_jvm()?;
-    let mut env = jvm.attach_current_thread()?;
+fn get_view_size(app: &AndroidApp) -> Result<(i32, i32), Box<dyn std::error::Error>> {
+    let size = with_activity(app, |env, activity| {
+        let width = JavaInterface::get_surface_width(env, activity);
+        let height = JavaInterface::get_surface_height(env, activity);
+        (width, height)
+    })?;
 
-    let width = JavaInterface::get_surface_width(&mut env, &activity);
-    let height = JavaInterface::get_surface_height(&mut env, &activity);
-
-    Ok((width, height))
+    Ok(size)
 }
 
 #[no_mangle]
 fn android_main(app: AndroidApp) {
     log::info!("Starting android_main...");
+    // Must happen before any reqwest client is built (e.g. by the navigator backend).
+    let _ = rustls::crypto::ring::default_provider().install_default();
     run(app);
 }

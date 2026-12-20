@@ -21,3 +21,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "Ruffle"
 include(":app")
+include(":rustls-platform-verifier")
