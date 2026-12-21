@@ -55,11 +55,25 @@ impl AAudioAudioBackend {
         Ok(())
     }
 
+    /// Called every tick: replaces a stream the system disconnected (route
+    /// change, output closed right after open) or one that failed to (re)open.
     pub fn recreate_stream_if_needed(&mut self) {
-        let stream_state = self.stream.as_ref().unwrap().state();
-        if stream_state == AudioStreamState::Disconnected {
-            // I'm sure it's fine...
-            let _ = self.recreate_stream();
+        let needs_recreate = match self.stream.as_ref() {
+            Some(stream) => stream.state() == AudioStreamState::Disconnected,
+            None => true,
+        };
+        if needs_recreate {
+            self.try_recreate_stream();
+        }
+    }
+
+    /// Recreation that never panics. On failure the stream is dropped so the
+    /// next tick retries; the player keeps running silent meanwhile.
+    fn try_recreate_stream(&mut self) {
+        // Drop the dead stream first so its callback stops before a new one opens.
+        self.stream = None;
+        if let Err(e) = self.recreate_stream() {
+            log::warn!("Audio stream could not be recreated, will retry: {e}");
         }
     }
 }
@@ -67,21 +81,30 @@ impl AAudioAudioBackend {
 impl AudioBackend for AAudioAudioBackend {
     impl_audio_mixer_backend!(mixer);
 
+    // AAudio can disconnect a stream at any moment, including between
+    // open_stream() and the first request_start(). That is an expected runtime
+    // condition, not a bug, so neither of these may panic: record the wanted
+    // state and rebuild the stream, which starts it when not paused.
     fn play(&mut self) {
-        self.stream
-            .as_mut()
-            .expect("Error trying to resume audio stream.")
-            .request_start()
-            .expect("Error trying to resume audio stream.");
         self.paused = false;
+        let started = match self.stream.as_ref() {
+            Some(stream) => stream.request_start(),
+            None => return self.try_recreate_stream(),
+        };
+        if let Err(e) = started {
+            log::warn!("Audio stream failed to start ({e}), recreating");
+            self.try_recreate_stream();
+        }
     }
 
     fn pause(&mut self) {
-        self.stream
-            .as_mut()
-            .expect("Error trying to pause audio stream.")
-            .request_pause()
-            .expect("Error trying to pause audio stream.");
         self.paused = true;
+        if let Some(stream) = self.stream.as_ref() {
+            if let Err(e) = stream.request_pause() {
+                // A dead stream is already silent; the tick loop replaces it
+                // (left paused) so a later play() has something to start.
+                log::warn!("Audio stream failed to pause: {e}");
+            }
+        }
     }
 }
